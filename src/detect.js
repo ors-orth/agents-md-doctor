@@ -8,6 +8,9 @@ const {
 } = require("./files");
 
 const COMMAND_KINDS = ["install", "lint", "test", "build"];
+const CONFIDENCE_PRIORITY = { high: 3, medium: 2, low: 1 };
+const SHELL_CONTROL_WORDS = new Set(["case", "do", "done", "else", "elif", "esac", "fi", "for", "if", "then", "while"]);
+const MAKE_OPTIONS_WITH_VALUE = new Set(["-C", "-f", "--directory", "--file", "--makefile"]);
 
 function detectProject(root) {
   const project = {
@@ -218,12 +221,27 @@ function detectGithubActions(project) {
   for (const filePath of workflowFiles) {
     const relativePath = path.relative(project.root, filePath).replaceAll(path.sep, "/");
     const text = readTextIfExists(filePath) || "";
+    const runCommands = extractWorkflowRunCommands(text);
     project.files.push(relativePath);
     project.workflows.push({
       path: relativePath,
       text,
-      runCommands: extractWorkflowRunCommands(text),
+      runCommands,
     });
+
+    for (const command of runCommands) {
+      const detected = detectWorkflowRunCommand(command);
+      if (detected) {
+        addCommand(
+          project,
+          detected.kind,
+          detected.command,
+          `${relativePath}:run`,
+          "medium",
+          "GitHub Actions run command.",
+        );
+      }
+    }
   }
 }
 
@@ -232,32 +250,563 @@ function extractWorkflowRunCommands(text) {
   const lines = text.split(/\r?\n/);
 
   for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index];
-    const inline = line.match(/^\s*run:\s+(.+?)\s*$/);
-    if (inline && !["|", ">"].includes(inline[1])) {
-      commands.push(inline[1].trim());
+    const run = parseWorkflowRunLine(lines[index]);
+    if (!run) {
       continue;
     }
 
-    if (/^\s*run:\s*[|>]\s*$/.test(line)) {
-      const indent = leadingSpaces(line);
-      const block = [];
-      for (let cursor = index + 1; cursor < lines.length; cursor += 1) {
-        if (lines[cursor].trim() === "") {
-          block.push("");
-          continue;
-        }
-        if (leadingSpaces(lines[cursor]) <= indent) {
-          break;
-        }
-        block.push(lines[cursor].trim());
-        index = cursor;
+    const blockEnd = run.isBlock ? workflowBlockEnd(lines, index, run.keyIndent) : index;
+    const step = workflowStepBounds(lines, index, run);
+    if (
+      !isWorkflowStepRunField(run, step)
+      || hasDefaultWorkingDirectoryForRun(lines, index)
+      || hasWorkingDirectoryInStep(lines, step, index, blockEnd)
+    ) {
+      index = blockEnd;
+      continue;
+    }
+
+    if (run.isBlock) {
+      const command = simpleWorkflowBlockCommand(lines.slice(index + 1, blockEnd + 1));
+      if (command) {
+        commands.push(command);
       }
-      commands.push(...block.filter((entry) => entry && !entry.startsWith("#")));
+      index = blockEnd;
+      continue;
+    }
+
+    if (run.value) {
+      commands.push(run.value);
     }
   }
 
   return commands;
+}
+
+function parseWorkflowRunLine(line) {
+  const match = line.match(/^(\s*)(-\s*)?run:\s*(.*?)\s*$/);
+  if (!match) {
+    return undefined;
+  }
+
+  const value = match[3].trim();
+  if (!value) {
+    return undefined;
+  }
+
+  return {
+    isBlock: isYamlBlockScalar(value),
+    keyIndent: match[1].length + (match[2] ? match[2].length : 0),
+    startsStep: Boolean(match[2]),
+    value,
+  };
+}
+
+function isYamlBlockScalar(value) {
+  return /^[|>][-+]?(?:\s+#.*)?$/.test(value);
+}
+
+function workflowBlockEnd(lines, runIndex, keyIndent) {
+  let contentIndent;
+  let end = runIndex;
+
+  for (let cursor = runIndex + 1; cursor < lines.length; cursor += 1) {
+    const line = lines[cursor];
+    if (line.trim() === "") {
+      end = cursor;
+      continue;
+    }
+
+    const indent = leadingSpaces(line);
+    if (contentIndent === undefined) {
+      if (indent <= keyIndent) {
+        break;
+      }
+      contentIndent = indent;
+    } else if (indent < contentIndent) {
+      break;
+    }
+
+    end = cursor;
+  }
+
+  return end;
+}
+
+function workflowStepBounds(lines, runIndex, run) {
+  if (run.startsStep) {
+    const stepIndent = leadingSpaces(lines[runIndex]);
+    return {
+      start: runIndex,
+      end: workflowStepEnd(lines, runIndex, stepIndent),
+      directFieldIndent: run.keyIndent,
+      isStep: isWorkflowStepsListItem(lines, runIndex, stepIndent),
+      stepIndent,
+    };
+  }
+
+  for (let cursor = runIndex - 1; cursor >= 0; cursor -= 1) {
+    const line = lines[cursor];
+    if (line.trim() === "") {
+      continue;
+    }
+
+    const indent = leadingSpaces(line);
+    if (indent >= run.keyIndent) {
+      continue;
+    }
+
+    if (/^\s*-\s+/.test(line)) {
+      return {
+        start: cursor,
+        end: workflowStepEnd(lines, cursor, indent),
+        directFieldIndent: listItemKeyIndent(line),
+        isStep: isWorkflowStepsListItem(lines, cursor, indent),
+        stepIndent: indent,
+      };
+    }
+    break;
+  }
+
+  return {
+    start: workflowMapStart(lines, runIndex, run.keyIndent),
+    end: workflowMapEnd(lines, runIndex, run.keyIndent),
+    directFieldIndent: run.keyIndent,
+    isStep: false,
+    stepIndent: run.keyIndent,
+  };
+}
+
+function isWorkflowStepRunField(run, step) {
+  return step.isStep && (run.startsStep || run.keyIndent === step.directFieldIndent);
+}
+
+function isWorkflowStepsListItem(lines, itemIndex, itemIndent) {
+  return parentYamlKey(lines, itemIndex, itemIndent) === "steps";
+}
+
+function parentYamlKey(lines, index, childIndent) {
+  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+    const trimmed = lines[cursor].trim();
+    if (!trimmed || trimmed.startsWith("#")) {
+      continue;
+    }
+
+    if (leadingSpaces(lines[cursor]) >= childIndent) {
+      continue;
+    }
+
+    return yamlKeyName(lines[cursor]);
+  }
+  return undefined;
+}
+
+function workflowStepEnd(lines, stepStart, stepIndent) {
+  for (let cursor = stepStart + 1; cursor < lines.length; cursor += 1) {
+    if (lines[cursor].trim() !== "" && leadingSpaces(lines[cursor]) <= stepIndent) {
+      return cursor - 1;
+    }
+  }
+  return lines.length - 1;
+}
+
+function listItemKeyIndent(line) {
+  const match = line.match(/^(\s*)(-\s+)/);
+  return match ? match[1].length + match[2].length : leadingSpaces(line);
+}
+
+function workflowMapStart(lines, runIndex, keyIndent) {
+  for (let cursor = runIndex - 1; cursor >= 0; cursor -= 1) {
+    if (lines[cursor].trim() !== "" && leadingSpaces(lines[cursor]) < keyIndent) {
+      return cursor + 1;
+    }
+  }
+  return 0;
+}
+
+function workflowMapEnd(lines, runIndex, keyIndent) {
+  for (let cursor = runIndex + 1; cursor < lines.length; cursor += 1) {
+    if (lines[cursor].trim() !== "" && leadingSpaces(lines[cursor]) < keyIndent) {
+      return cursor - 1;
+    }
+  }
+  return lines.length - 1;
+}
+
+function hasDefaultWorkingDirectoryForRun(lines, runIndex) {
+  return hasWorkflowDefaultWorkingDirectory(lines) || hasJobDefaultWorkingDirectory(lines, runIndex);
+}
+
+function hasWorkflowDefaultWorkingDirectory(lines) {
+  for (let index = 0; index < lines.length; index += 1) {
+    if (leadingSpaces(lines[index]) === 0 && yamlKeyName(lines[index]) === "defaults") {
+      if (hasDefaultRunWorkingDirectory(lines, index, yamlBlockEnd(lines, index, 0))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hasJobDefaultWorkingDirectory(lines, runIndex) {
+  const job = workflowJobBounds(lines, runIndex);
+  if (!job || job.fieldIndent === undefined) {
+    return false;
+  }
+
+  for (let index = job.start + 1; index <= job.end; index += 1) {
+    if (leadingSpaces(lines[index]) === job.fieldIndent && yamlKeyName(lines[index]) === "defaults") {
+      if (hasDefaultRunWorkingDirectory(lines, index, yamlBlockEnd(lines, index, job.fieldIndent))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function workflowJobBounds(lines, runIndex) {
+  for (let index = 0; index < lines.length; index += 1) {
+    if (leadingSpaces(lines[index]) !== 0 || yamlKeyName(lines[index]) !== "jobs") {
+      continue;
+    }
+
+    const jobsEnd = yamlBlockEnd(lines, index, 0);
+    if (runIndex <= index || runIndex > jobsEnd) {
+      continue;
+    }
+
+    const jobIndent = directChildIndent(lines, index, jobsEnd, 0);
+    if (jobIndent === undefined) {
+      return undefined;
+    }
+
+    for (let cursor = index + 1; cursor <= jobsEnd; cursor += 1) {
+      if (leadingSpaces(lines[cursor]) !== jobIndent || !yamlKeyName(lines[cursor])) {
+        continue;
+      }
+
+      const jobEnd = yamlBlockEnd(lines, cursor, jobIndent);
+      if (runIndex >= cursor && runIndex <= jobEnd) {
+        return {
+          start: cursor,
+          end: jobEnd,
+          fieldIndent: directChildIndent(lines, cursor, jobEnd, jobIndent),
+          indent: jobIndent,
+        };
+      }
+    }
+  }
+
+  return undefined;
+}
+
+function hasDefaultRunWorkingDirectory(lines, defaultsStart, defaultsEnd) {
+  for (let index = defaultsStart + 1; index <= defaultsEnd; index += 1) {
+    if (yamlKeyName(lines[index]) !== "run") {
+      continue;
+    }
+
+    const runIndent = leadingSpaces(lines[index]);
+    const runEnd = yamlBlockEnd(lines, index, runIndent);
+    for (let cursor = index + 1; cursor <= runEnd; cursor += 1) {
+      if (leadingSpaces(lines[cursor]) > runIndent && yamlKeyName(lines[cursor]) === "working-directory") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function yamlBlockEnd(lines, start, indent) {
+  for (let cursor = start + 1; cursor < lines.length; cursor += 1) {
+    if (lines[cursor].trim() !== "" && leadingSpaces(lines[cursor]) <= indent) {
+      return cursor - 1;
+    }
+  }
+  return lines.length - 1;
+}
+
+function directChildIndent(lines, start, end, parentIndent) {
+  for (let index = start + 1; index <= end; index += 1) {
+    if (lines[index].trim() !== "" && leadingSpaces(lines[index]) > parentIndent) {
+      return leadingSpaces(lines[index]);
+    }
+  }
+  return undefined;
+}
+
+function yamlKeyName(line) {
+  const match = line.match(/^\s*(?:-\s*)?([A-Za-z_][A-Za-z0-9_-]*):(?:\s|$)/);
+  return match ? match[1] : undefined;
+}
+
+function hasWorkingDirectoryInStep(lines, step, runIndex, blockEnd) {
+  for (let index = step.start; index <= step.end; index += 1) {
+    if (index > runIndex && index <= blockEnd) {
+      continue;
+    }
+    if (/^\s*(?:-\s*)?working-directory\s*:/.test(lines[index])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function simpleWorkflowBlockCommand(lines) {
+  const commands = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) {
+      continue;
+    }
+    commands.push(trimmed);
+    if (commands.length > 1) {
+      return undefined;
+    }
+  }
+  return commands[0];
+}
+
+function detectWorkflowRunCommand(command) {
+  const normalized = normalizeWorkflowRunCommand(command);
+  if (!normalized) {
+    return undefined;
+  }
+
+  const words = splitShellWords(normalized);
+  if (!words || words.length === 0) {
+    return undefined;
+  }
+
+  const commandWords = stripEnvAssignments(words);
+  if (commandWords.length === 0 || isShellControlWord(commandWords[0])) {
+    return undefined;
+  }
+
+  const kind = workflowCommandKind(commandWords);
+  return kind ? { kind, command: normalized } : undefined;
+}
+
+function normalizeWorkflowRunCommand(command) {
+  let normalized = command.trim();
+  if (!normalized) {
+    return undefined;
+  }
+
+  normalized = stripOuterQuotes(normalized);
+  normalized = stripTrailingShellComment(normalized).trim().replace(/\s+/g, " ");
+
+  if (
+    !normalized
+    || normalized.endsWith("\\")
+    || /(?:&&|\|\||[;|<>`])/.test(normalized)
+    || normalized.includes("$(")
+  ) {
+    return undefined;
+  }
+
+  return normalized;
+}
+
+function stripOuterQuotes(value) {
+  if (value.length < 2) {
+    return value;
+  }
+  const first = value[0];
+  const last = value[value.length - 1];
+  return (first === last && (first === "\"" || first === "'")) ? value.slice(1, -1) : value;
+}
+
+function stripTrailingShellComment(value) {
+  let quote = "";
+  for (let index = 0; index < value.length; index += 1) {
+    const char = value[index];
+    if (quote) {
+      if (char === quote) {
+        quote = "";
+      }
+      continue;
+    }
+    if (char === "\"" || char === "'") {
+      quote = char;
+      continue;
+    }
+    if (char === "#" && (index === 0 || /\s/.test(value[index - 1]))) {
+      return value.slice(0, index);
+    }
+  }
+  return value;
+}
+
+function splitShellWords(value) {
+  const words = [];
+  let current = "";
+  let quote = "";
+
+  for (let index = 0; index < value.length; index += 1) {
+    const char = value[index];
+    if (quote) {
+      if (char === quote) {
+        quote = "";
+      } else {
+        current += char;
+      }
+      continue;
+    }
+
+    if (char === "\"" || char === "'") {
+      quote = char;
+    } else if (/\s/.test(char)) {
+      if (current) {
+        words.push(current);
+        current = "";
+      }
+    } else {
+      current += char;
+    }
+  }
+
+  if (quote) {
+    return undefined;
+  }
+  if (current) {
+    words.push(current);
+  }
+  return words;
+}
+
+function stripEnvAssignments(words) {
+  let index = 0;
+  while (index < words.length && /^[A-Za-z_][A-Za-z0-9_]*=.*/.test(words[index])) {
+    index += 1;
+  }
+  return words.slice(index);
+}
+
+function isShellControlWord(word) {
+  return SHELL_CONTROL_WORDS.has(word);
+}
+
+function workflowCommandKind(words) {
+  return nodeWorkflowCommandKind(words)
+    || makeWorkflowCommandKind(words)
+    || cargoWorkflowCommandKind(words)
+    || pythonWorkflowCommandKind(words);
+}
+
+function nodeWorkflowCommandKind(words) {
+  const [manager, subcommand] = words;
+
+  if (
+    manager === "npm"
+    && (subcommand === "ci" || subcommand === "install")
+    && hasOnlyOptionArguments(words.slice(2))
+  ) {
+    return "install";
+  }
+  if (
+    (manager === "pnpm" || manager === "yarn" || manager === "bun")
+    && subcommand === "install"
+    && hasOnlyOptionArguments(words.slice(2))
+  ) {
+    return "install";
+  }
+
+  if (manager === "npm") {
+    if (subcommand === "test") {
+      return "test";
+    }
+    if (subcommand === "run") {
+      return scriptCommandKind(words[2]);
+    }
+    return undefined;
+  }
+
+  if (manager === "pnpm" || manager === "yarn") {
+    const scriptName = subcommand === "run" ? words[2] : subcommand;
+    return scriptCommandKind(scriptName);
+  }
+
+  if (manager === "bun") {
+    if (subcommand === "test") {
+      return "test";
+    }
+    if (subcommand === "run") {
+      return scriptCommandKind(words[2]);
+    }
+  }
+
+  return undefined;
+}
+
+function scriptCommandKind(scriptName) {
+  if (scriptName === "lint") return "lint";
+  if (scriptName === "test") return "test";
+  if (scriptName === "build") return "build";
+  return undefined;
+}
+
+function hasOnlyOptionArguments(args) {
+  return args.every((arg) => arg.startsWith("-"));
+}
+
+function makeWorkflowCommandKind(words) {
+  if (words[0] !== "make") {
+    return undefined;
+  }
+
+  const target = makeTarget(words.slice(1));
+  if (target === "lint") return "lint";
+  if (target === "test") return "test";
+  if (target === "build") return "build";
+  return undefined;
+}
+
+function makeTarget(args) {
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg.includes("=")) {
+      continue;
+    }
+    if (MAKE_OPTIONS_WITH_VALUE.has(arg)) {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      continue;
+    }
+    return arg;
+  }
+  return undefined;
+}
+
+function cargoWorkflowCommandKind(words) {
+  if (words[0] !== "cargo") {
+    return undefined;
+  }
+  if (words[1] === "clippy") return "lint";
+  if (words[1] === "test") return "test";
+  if (words[1] === "build") return "build";
+  return undefined;
+}
+
+function pythonWorkflowCommandKind(words) {
+  if (words[0] === "ruff" && words[1] === "check") {
+    return "lint";
+  }
+  if (words[0] === "pytest") {
+    return "test";
+  }
+  if (words[0] === "python" && words[1] === "-m") {
+    if (words[2] === "pytest") return "test";
+    if (words[2] === "build") return "build";
+  }
+  if (words[0] === "uv") {
+    if (words[1] === "build") return "build";
+    if (words[1] === "run" && words[2] === "pytest") return "test";
+    if (words[1] === "run" && words[2] === "ruff" && words[3] === "check") return "lint";
+  }
+  return undefined;
 }
 
 function leadingSpaces(line) {
@@ -270,14 +819,20 @@ function addCommand(project, kind, command, source, confidence, reason) {
 }
 
 function dedupeCommands(commands) {
-  const seen = new Set();
+  const indexesByCommand = new Map();
   const result = [];
   for (const command of commands) {
-    if (seen.has(command.command)) {
+    const existingIndex = indexesByCommand.get(command.command);
+    if (existingIndex === undefined) {
+      indexesByCommand.set(command.command, result.length);
+      result.push(command);
       continue;
     }
-    seen.add(command.command);
-    result.push(command);
+
+    const existing = result[existingIndex];
+    if (confidencePriority(command) > confidencePriority(existing)) {
+      result[existingIndex] = command;
+    }
   }
   return result;
 }
@@ -285,6 +840,10 @@ function dedupeCommands(commands) {
 function compareCommands(a, b) {
   const rank = { high: 0, medium: 1, low: 2 };
   return rank[a.confidence] - rank[b.confidence] || a.command.localeCompare(b.command);
+}
+
+function confidencePriority(command) {
+  return CONFIDENCE_PRIORITY[command.confidence] || 0;
 }
 
 function escapeRegExp(value) {
@@ -297,4 +856,3 @@ module.exports = {
   detectNodePackageManager,
   parseMakeTargets,
 };
-

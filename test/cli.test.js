@@ -26,6 +26,28 @@ test("init generates AGENTS.md from package.json scripts", () => {
   assert.match(agents, /- Build: `npm run build`/);
 });
 
+test("init includes commands detected from GitHub Actions workflows", () => {
+  const root = tempDir();
+  writeWorkflow(
+    root,
+    "ci.yml",
+    `
+name: CI
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: uv run pytest
+`,
+  );
+
+  const result = runCli(["init", "--cwd", root]);
+
+  assert.equal(result.status, 0, result.stderr);
+  const agents = fs.readFileSync(path.join(root, "AGENTS.md"), "utf8");
+  assert.match(agents, /- Test: `uv run pytest` \(medium confidence, from \.github\/workflows\/ci\.yml:run\)/);
+});
+
 test("codex-review-setup generates prompt and workflow", () => {
   const root = tempDir();
   writeJson(path.join(root, "package.json"), {
@@ -76,3 +98,8 @@ function writeJson(filePath, value) {
   fs.writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`);
 }
 
+function writeWorkflow(root, name, text) {
+  const workflowsDir = path.join(root, ".github", "workflows");
+  fs.mkdirSync(workflowsDir, { recursive: true });
+  fs.writeFileSync(path.join(workflowsDir, name), text);
+}
