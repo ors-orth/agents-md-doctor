@@ -69,6 +69,30 @@ test("codex-review-setup generates prompt and workflow", () => {
   assert.match(workflow, /actions\/github-script@v9/);
 });
 
+test("doctor reports detected files, commands, lint counts, and score without writing files", () => {
+  const root = tempDir();
+  writeJson(path.join(root, "package.json"), {
+    scripts: {
+      lint: "eslint .",
+      test: "node --test",
+      build: "tsc",
+    },
+  });
+
+  const result = runCli(["doctor", "--cwd", root]);
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Project files:\n- package\.json/);
+  assert.match(result.stdout, /- install: 1 command\(s\): `npm install`/);
+  assert.match(result.stdout, /- lint: 1 command\(s\): `npm run lint`/);
+  assert.match(result.stdout, /- test: 1 command\(s\): `npm run test`/);
+  assert.match(result.stdout, /- build: 1 command\(s\): `npm run build`/);
+  assert.match(result.stdout, /Lint: 0 error\(s\), 1 warning\(s\)/);
+  assert.match(result.stdout, /WARNING AGENTS\.md `AGENTS\.md` was not found/);
+  assert.match(result.stdout, /Score: 75\/100/);
+  assert.equal(fs.existsSync(path.join(root, "AGENTS.md")), false);
+});
+
 test("lint exits non-zero for a missing package script", () => {
   const root = tempDir();
   writeJson(path.join(root, "package.json"), {

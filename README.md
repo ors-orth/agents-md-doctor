@@ -34,6 +34,16 @@ npm test
 
 ## Commands
 
+### `doctor`
+
+Diagnose whether the repository is ready for AI coding agents without writing files.
+
+```sh
+npx agents-md-doctor doctor
+```
+
+The report lists detected project files, inferred install/lint/test/build commands, lint errors and warnings, and a final `Score: NN/100`.
+
 ### `init`
 
 Generate `AGENTS.md` from the repository's detected files and commands.
@@ -96,8 +106,10 @@ You need to add an `OPENAI_API_KEY` repository secret before Codex review jobs c
 
 ```sh
 npx agents-md-doctor <command> --cwd path/to/repo
-npx agents-md-doctor <command> --dry-run
-npx agents-md-doctor <command> --force
+npx agents-md-doctor init --dry-run
+npx agents-md-doctor init --force
+npx agents-md-doctor codex-review-setup --dry-run
+npx agents-md-doctor codex-review-setup --force
 ```
 
 ## Design Principles

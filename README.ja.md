@@ -34,6 +34,16 @@ npm test
 
 ## コマンド
 
+### `doctor`
+
+ファイルを書き換えずに、repository が AI coding agent にとって整備されているかを診断します。
+
+```sh
+npx agents-md-doctor doctor
+```
+
+レポートには、検出された project files、推定された install / lint / test / build コマンド、lint errors / warnings、最後に `Score: NN/100` が表示されます。
+
 ### `init`
 
 検出したリポジトリ構成とコマンドから `AGENTS.md` を生成します。
@@ -96,8 +106,10 @@ Codex review job を動かすには、GitHub repository secret として `OPENAI
 
 ```sh
 npx agents-md-doctor <command> --cwd path/to/repo
-npx agents-md-doctor <command> --dry-run
-npx agents-md-doctor <command> --force
+npx agents-md-doctor init --dry-run
+npx agents-md-doctor init --force
+npx agents-md-doctor codex-review-setup --dry-run
+npx agents-md-doctor codex-review-setup --force
 ```
 
 ## 設計方針

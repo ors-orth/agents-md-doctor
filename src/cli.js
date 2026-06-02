@@ -6,7 +6,7 @@ const {
   generateCodexReviewWorkflow,
 } = require("./generate");
 const { lintProject } = require("./lint");
-const { writeFileIfAllowed } = require("./files");
+const { fileExists, writeFileIfAllowed } = require("./files");
 
 const VERSION = require("../package.json").version;
 
@@ -57,6 +57,13 @@ async function main(argv) {
     printWriteResult(promptResult);
     printWriteResult(workflowResult);
     printDetectedSummary(project);
+    return;
+  }
+
+  if (command === "doctor") {
+    const project = detectProject(root);
+    const report = lintProject(project);
+    printDoctorReport(project, report);
     return;
   }
 
@@ -115,18 +122,20 @@ function printHelp() {
 Generate and lint AI-agent repository instructions.
 
 Usage:
+  agents-md-doctor doctor [--cwd <path>]
   agents-md-doctor init [--force] [--dry-run] [--cwd <path>]
   agents-md-doctor lint [--cwd <path>]
   agents-md-doctor codex-review-setup [--force] [--dry-run] [--cwd <path>]
 
 Commands:
+  doctor               Diagnose whether the repository is ready for AI coding agents.
   init                 Generate AGENTS.md from repository files.
   lint                 Check AGENTS.md and Codex review setup.
   codex-review-setup   Generate Codex PR review prompt and GitHub Actions workflow.
 
 Options:
-  --force, -f          Overwrite existing generated files.
-  --dry-run            Print what would be written without changing files.
+  --force, -f          Overwrite existing generated files for generation commands.
+  --dry-run            Print generated files without writing them for generation commands.
   --cwd <path>         Run against a different repository root.
   --help, -h           Show help.
   --version, -v        Show version.`);
@@ -152,6 +161,58 @@ function printDetectedSummary(project) {
   console.log(`detected ${project.files.length} project file(s); commands ${counts}`);
 }
 
+function printDoctorReport(project, report) {
+  console.log("Project files:");
+  if (project.files.length === 0) {
+    console.log("- none detected");
+  } else {
+    for (const file of project.files) {
+      console.log(`- ${file}`);
+    }
+  }
+
+  console.log("");
+  console.log("Commands:");
+  for (const kind of ["install", "lint", "test", "build"]) {
+    console.log(`- ${kind}: ${formatDoctorCommands(project.commands[kind])}`);
+  }
+
+  console.log("");
+  console.log(`Lint: ${report.errors.length} error(s), ${report.warnings.length} warning(s)`);
+  printLintReport(report);
+
+  console.log("");
+  console.log(`Score: ${doctorScore(project, report)}/100`);
+}
+
+function formatDoctorCommands(commands) {
+  if (commands.length === 0) {
+    return "0 command(s)";
+  }
+
+  const commandList = commands
+    .slice(0, 3)
+    .map((entry) => `\`${entry.command}\``)
+    .join(", ");
+  const suffix = commands.length > 3 ? `, +${commands.length - 3} more` : "";
+  return `${commands.length} command(s): ${commandList}${suffix}`;
+}
+
+function doctorScore(project, report) {
+  let score = 100;
+  score -= report.errors.length * 20;
+  score -= report.warnings.length * 5;
+  if (!fileExists(path.join(project.root, "AGENTS.md"))) {
+    score -= 20;
+  }
+  for (const kind of ["lint", "test", "build"]) {
+    if (project.commands[kind].length === 0) {
+      score -= 10;
+    }
+  }
+  return Math.max(0, score);
+}
+
 function printLintReport(report) {
   for (const issue of [...report.errors, ...report.warnings]) {
     const label = issue.severity.toUpperCase();
@@ -173,4 +234,3 @@ module.exports = {
   main,
   parseArgs,
 };
-
