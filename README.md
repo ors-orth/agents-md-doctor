@@ -71,7 +71,7 @@ The linter currently checks for:
 - Vague guidance such as "as needed" or "適宜" where concrete commands are expected.
 - Commands that reference missing `package.json` scripts or Make targets.
 - Python, Rust, or Node commands without matching project files.
-- Dangerous Codex workflow settings such as `pull_request_target` with OpenAI secrets, `sandbox: danger-full-access`, `safety-strategy: unsafe`, and automatic `git push`.
+- Dangerous or incomplete Codex workflow settings such as `pull_request_target` with OpenAI secrets, checkout without `persist-credentials: false`, missing `sandbox` or `safety-strategy`, Codex execution jobs with `pull-requests: write`, prompts mixed with untrusted pull request text, `sandbox: danger-full-access`, `safety-strategy: unsafe`, and automatic `git push`.
 
 ## Supported Detection Scope
 

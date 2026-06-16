@@ -71,7 +71,7 @@ npx agents-md-doctor lint
 - 「適宜」「必要に応じて」「as needed」のような、具体コマンドがない曖昧な指示。
 - 存在しない `package.json` script や Make target を参照しているコマンド。
 - 対応する project file がない Node / Python / Rust コマンド。
-- `pull_request_target` と OpenAI secrets の組み合わせ、`sandbox: danger-full-access`、`safety-strategy: unsafe`、自動 `git push` などの危険な Codex workflow 設定。
+- `pull_request_target` と OpenAI secrets の組み合わせ、`persist-credentials: false` がない checkout、`sandbox` / `safety-strategy` 未指定、Codex 実行 job の `pull-requests: write`、pull request 由来テキストと混ざる prompt、`sandbox: danger-full-access`、`safety-strategy: unsafe`、自動 `git push` などの危険または不十分な Codex workflow 設定。
 
 ## 検出対象スコープ
 
