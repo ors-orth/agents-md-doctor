@@ -10,29 +10,42 @@ permissions:
 
 jobs:
   test:
+    name: test (${{ matrix.major }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        node-version: [18, 20, 22]
+        include:
+          - { major: 22, version: '^22.24.0' }
+          - { major: 24, version: '^24.24.0' }
+          - { major: 26, version: '^26.15.0' }
     steps:
       - uses: actions/checkout@v6
-
-      - uses: actions/setup-node@v6
         with:
-          node-version: ${{ matrix.node-version }}
+          persist-credentials: false
+      - uses: ./.github/actions/test-cli
+        with:
+          node-version: ${{ matrix.version }}
 
-      - name: Install dependencies
-        run: npm install
-
-      - name: Check JavaScript syntax
-        run: npm run lint
-
-      - name: Run tests
-        run: npm test
-
-      - name: Check CLI help
-        run: npm run build
-
-      - name: Run agents-md-doctor lint
-        run: node bin/agents-md-doctor.js lint
+  # package.json の最低対応版と main の必須チェックに合わせ、旧系列でも同じ検証を行う。
+  compatibility:
+    name: test (${{ matrix.major }})
+    needs: test
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        major: [18, 20]
+    steps:
+      # 新系列の失敗やキャンセルを、依存ジョブのスキップで見逃さない。
+      - name: Node.js 22・24・26 の成功を確認
+        env:
+          SUPPORTED_RESULT: ${{ needs.test.result }}
+        run: test "$SUPPORTED_RESULT" = success
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/test-cli
+        with:
+          node-version: ${{ matrix.major }}
