@@ -1,0 +1,32 @@
+name: CLI の検証
+description: 指定した Node.js で構文・テスト・ヘルプ・設定ファイルを確認する
+inputs:
+  node-version:
+    description: 検証に使用する Node.js のバージョン
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v6
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - name: Install dependencies
+      shell: bash
+      run: npm install
+
+    - name: Check JavaScript syntax
+      shell: bash
+      run: npm run lint
+
+    - name: Run tests
+      shell: bash
+      run: npm test
+
+    - name: Check CLI help
+      shell: bash
+      run: npm run build
+
+    - name: Run agents-md-doctor lint
+      shell: bash
+      run: node bin/agents-md-doctor.js lint
